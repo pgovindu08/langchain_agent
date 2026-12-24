@@ -82,7 +82,7 @@ You need:
 ### 1. Get the code
 
 ```bash
-git clone <this-repo-url>
+git clone https://github.com/pgovindu08/langchain_agent.git
 cd langchain_workflow
 ```
 
