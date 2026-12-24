@@ -83,7 +83,7 @@ You need:
 
 ```bash
 git clone https://github.com/pgovindu08/langchain_agent.git
-cd langchain_workflow
+cd langchain_agent
 ```
 
 ### 2. Create a virtual environment and install the libraries
