@@ -24,13 +24,18 @@ Usage
   export GROQ_API_KEY=...
   python mmucc_graph.py run                         # uses the bundled PDF + DB_PATH below
   python mmucc_graph.py run --pdf other.pdf --db other.duckdb
-  python mmucc_graph.py resume                      # after a quota stop
+  python mmucc_graph.py run --provider mock --limit-elements 8   # fast, offline smoke test
+  python mmucc_graph.py resume                      # after a quota stop (continues the last run)
   python mmucc_graph.py review --file review_bank.json   # after you edit the draft
+
+  --provider {mock,groq,anthropic,claude_cli}  (env LLM_PROVIDER, default groq)
+  --fresh    delete cache/calls/ before running, so prompt changes aren't served stale answers
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import difflib
 import json
 import operator
@@ -49,7 +54,6 @@ from pydantic import BaseModel, Field
 
 MODEL_A = os.getenv("MODEL_A", "openai/gpt-oss-20b")   # profiler + db grounder + organizer
 MODEL_B = os.getenv("MODEL_B", "openai/gpt-oss-120b")  # composer + critic
-THREAD_ID = os.getenv("THREAD_ID", "mmucc-v1")
 
 DEFAULT_PDF_PATH = str(
     Path(__file__).parent / "files"
@@ -166,81 +170,348 @@ class MergedQuestion(BaseModel):
 # =============================================================================
 # Built lazily so the parser and tests run without a Groq key.
 
+PROVIDER = os.getenv("LLM_PROVIDER", "groq")   # mock | groq | anthropic | claude_cli
+
+# Per-call-kind tuning, keyed off the tag prefix (see role_of_tag). Composer runs
+# warmer than the rest so gpt-oss doesn't repetition-loop into near-duplicates.
+MAX_TOKENS = {"profiler": 1500, "db_grounder": 2500, "composer": 4000,
+              "critic": 4000, "repair": 4000, "organizer": 1500}
+TEMPERATURE = {"profiler": 0, "db_grounder": 0, "composer": 0.4,
+               "critic": 0, "repair": 0, "organizer": 0}
+_TAG_KIND = {"profile": "profiler", "dbmap": "db_grounder", "compose": "composer",
+             "repair": "repair", "critic": "critic", "merge": "organizer"}
+
+
+def role_of_tag(tag: str) -> str:
+    """tag looks like 'profile:V3', 'dbmap:0', 'compose:vehicle', 'repair:r0:8',
+    'critic:0', 'merge:q004' -- this is how a call's temperature/max_tokens are picked."""
+    return _TAG_KIND[tag.split(":", 1)[0]]
+
+
+class BadOutput(RuntimeError):
+    """Unrecoverable parse/validation failure after one in-call re-ask. Never retried."""
+
+
+class QuotaExceeded(RuntimeError):
+    """A provider's daily/usage quota was hit. The run stops cleanly; resume later
+    instead of sleeping through a multi-hour backoff that will fail anyway."""
+
+
+_RATE_LIMIT_PAT = re.compile(
+    r"429|rate.?limit|too many requests|overloaded|5\d\d\b|timed? ?out|"
+    r"connection (reset|refused|error)", re.I)
+_QUOTA_PAT = re.compile(r"tokens per day|daily (token|usage) limit|usage limit", re.I)
+
+
+def is_rate_limit(err: Exception) -> bool:
+    """RetryPolicy's retry_on. True only for genuinely transient failures -- unlike
+    the old `isinstance(err, ValueError)` catch-all, BadOutput/QuotaExceeded (and any
+    plain parse/validation error) are deliberately never retried."""
+    if isinstance(err, (BadOutput, QuotaExceeded)):
+        return False
+    if isinstance(err, TimeoutError):
+        return True
+    return bool(_RATE_LIMIT_PAT.search(str(err)))
+
+
+def _is_quota_error(err: Exception) -> bool:
+    return bool(_QUOTA_PAT.search(str(err)))
+
+
 _CLIENTS: dict = {}
 
 
-def llm(which: Literal["A", "B"]):
-    """Throttled ChatGroq client. One client (and one rate limiter) per model."""
-    if which not in _CLIENTS:
-        from langchain_core.rate_limiters import InMemoryRateLimiter
-        from langchain_groq import ChatGroq
+def _groq_client(model_name: str, temperature: float, max_tokens: int):
+    from langchain_core.rate_limiters import InMemoryRateLimiter
+    from langchain_groq import ChatGroq
 
-        # A: profiler (~1.7K-token calls) + db_grounder (~3K-token calls, schema + batch) + organizer.
-        #    20 s keeps the heavier db_grounder calls under ~8K tokens/min too.
-        # B: ~4-5K-token calls -> 1 every 40 s
-        every = 20 if which == "A" else 40
-        _CLIENTS[which] = ChatGroq(
-            model=MODEL_A if which == "A" else MODEL_B,
-            temperature=0,
-            max_retries=3,
-            reasoning_effort="low",   # gpt-oss reasoning tokens count toward your quota
-            rate_limiter=InMemoryRateLimiter(
-                requests_per_second=1 / every, check_every_n_seconds=0.5, max_bucket_size=1),
+    # A: profiler (~1.7K-token calls) + db_grounder (~3K-token calls, schema + batch) + organizer.
+    #    20 s keeps the heavier db_grounder calls under ~8K tokens/min too.
+    # B: ~4-5K-token calls -> 1 every 40 s
+    every = 20 if model_name == MODEL_A else 40
+    return ChatGroq(
+        model=model_name, temperature=temperature, max_tokens=max_tokens,
+        timeout=90, max_retries=0,       # one retry layer only: the graph's RetryPolicy
+        reasoning_effort="low",          # gpt-oss reasoning tokens count toward your quota
+        rate_limiter=InMemoryRateLimiter(
+            requests_per_second=1 / every, check_every_n_seconds=0.5, max_bucket_size=1),
+    )
+
+
+def _anthropic_client(model_name: str, temperature: float, max_tokens: int):
+    from langchain_anthropic import ChatAnthropic
+    return ChatAnthropic(model=model_name, temperature=temperature, max_tokens=max_tokens,
+                          timeout=90, max_retries=0)
+
+
+def _client(model_name: str, temperature: float, max_tokens: int):
+    """One client per (provider, model, temperature): composer and critic both run
+    on MODEL_B but need different temperatures, so the model name alone isn't a safe
+    cache key. mock/claude_cli don't keep a persistent client object."""
+    key = (PROVIDER, model_name, temperature)
+    if key not in _CLIENTS:
+        if PROVIDER == "groq":
+            _CLIENTS[key] = _groq_client(model_name, temperature, max_tokens)
+        elif PROVIDER == "anthropic":
+            _CLIENTS[key] = _anthropic_client(model_name, temperature, max_tokens)
+        else:
+            _CLIENTS[key] = None
+    return _CLIENTS[key]
+
+
+def _structured_invoke(chat_model, schema: type[BaseModel], system: str, user: str,
+                        method: str = "function_calling"):
+    from langchain_core.prompts import ChatPromptTemplate
+
+    prompt = ChatPromptTemplate.from_messages([("system", "{system}"), ("human", "{user}")])
+    chain = prompt | chat_model.with_structured_output(schema, method=method, include_raw=True)
+    return chain.invoke({"system": system, "user": user})
+
+
+def _invoke_groq(model_name, temperature, max_tokens, schema, system, user):
+    # method="json_schema" (not the "function_calling" default): Groq's gpt-oss models
+    # sometimes answer in plain content instead of the forced tool call that
+    # "function_calling" requires, which Groq then rejects with a 400 ("Tool choice is
+    # required, but model did not call a tool") that the retry policy does not catch.
+    # json_schema sidesteps the forced-tool-call path entirely.
+    result = _structured_invoke(_client(model_name, temperature, max_tokens), schema, system, user,
+                                 method="json_schema")
+    usage = getattr(result["raw"], "usage_metadata", None) or {}
+    return (result["parsed"], getattr(result["raw"], "content", None), usage,
+            result.get("parsing_error"))
+
+
+def _invoke_anthropic(model_name, temperature, max_tokens, schema, system, user):
+    result = _structured_invoke(_client(model_name, temperature, max_tokens), schema, system, user)
+    usage = getattr(result["raw"], "usage_metadata", None) or {}
+    return (result["parsed"], getattr(result["raw"], "content", None), usage,
+            result.get("parsing_error"))
+
+
+_CLAUDE_CLI_TIMEOUT = 90
+_CLAUDE_CLI_TOOLS_OFF = ["Bash", "Edit", "Write", "Read", "WebFetch", "WebSearch", "Glob", "Grep", "Task"]
+
+
+def _claude_cli_worker(model_name, temperature, max_tokens, module_name, cls_name,
+                        system, user, cwd, conn):
+    """Runs in its own OS process (fresh `spawn`, no inherited state), in its own
+    process group, so a stuck grandchild (the `claude` binary ChatClaudeCli shells
+    out to) can be killed too -- a prior audit of this repo found ChatClaudeCli's own
+    `default_request_timeout` does not reliably fire, so the parent enforces the real
+    deadline from outside (see call_model/_invoke_claude_cli)."""
+    try:
+        if hasattr(os, "setsid"):
+            os.setsid()
+        import importlib
+
+        from langchain_claude_cli import ChatClaudeCli
+
+        schema = getattr(importlib.import_module(module_name), cls_name)
+        model = ChatClaudeCli(
+            model=model_name, temperature=temperature, max_tokens=max_tokens,
+            default_request_timeout=_CLAUDE_CLI_TIMEOUT, max_retries=0, max_turns=1,
+            cwd=cwd, disallowed_tools=_CLAUDE_CLI_TOOLS_OFF,  # pure text-in/JSON-out, no file access
         )
-    return _CLIENTS[which]
+        result = _structured_invoke(model, schema, system, user, method="json_schema")
+        parsed = result["parsed"]
+        conn.send(("ok", parsed.model_dump_json() if parsed is not None else None,
+                   getattr(result["raw"], "content", None),
+                   getattr(result["raw"], "usage_metadata", None) or {},
+                   str(result["parsing_error"]) if result.get("parsing_error") else None))
+    except Exception as e:
+        kind = "bad_output"
+        try:
+            from langchain_claude_cli import exceptions as cc_ex
+
+            if isinstance(e, cc_ex.ClaudeCliBudgetExceededError):
+                kind = "quota"
+            elif isinstance(e, (cc_ex.ClaudeCliRateLimitError, cc_ex.ClaudeCliOverloadedError,
+                                 cc_ex.ClaudeCliTimeoutError, cc_ex.ClaudeCliTransportError)):
+                kind = "retryable"
+        except ImportError:
+            pass
+        conn.send(("fail", kind, f"{type(e).__name__}: {e}"))
+    finally:
+        conn.close()
+
+
+def _invoke_claude_cli(model_name, temperature, max_tokens, schema, system, user):
+    import multiprocessing as mp
+    import signal
+    import tempfile
+
+    ctx = mp.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe()
+    # Empty cwd: no repo file or CLAUDE.md leaks into this call -- pure text-in/JSON-out.
+    with tempfile.TemporaryDirectory(prefix="mmucc_claude_cli_") as empty_cwd:
+        p = ctx.Process(target=_claude_cli_worker,
+                         args=(model_name, temperature, max_tokens, schema.__module__,
+                               schema.__name__, system, user, empty_cwd, child_conn))
+        p.start()
+        p.join(_CLAUDE_CLI_TIMEOUT + 15)
+        if p.is_alive():
+            if hasattr(os, "getpgid"):
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            p.terminate()
+            p.join(5)
+            if p.is_alive():
+                p.kill()
+                p.join()
+            raise RuntimeError(f"rate limit (claude_cli): call exceeded "
+                               f"{_CLAUDE_CLI_TIMEOUT + 15}s and was killed")
+        if not parent_conn.poll():
+            raise RuntimeError(f"rate limit (claude_cli): worker exited "
+                               f"(code={p.exitcode}) without a result")
+        msg = parent_conn.recv()
+        if msg[0] == "fail":
+            _, kind, message = msg
+            if kind == "quota":
+                raise QuotaExceeded(message)
+            if kind == "retryable":
+                raise RuntimeError(f"rate limit (claude_cli): {message}")
+            return None, None, {}, message   # bad_output -> let ask() do its one re-ask
+        _, payload, raw, usage, parsing_error = msg
+        parsed = schema.model_validate_json(payload) if payload else None
+        return parsed, raw, usage, parsing_error
+
+
+_EID_RE = re.compile(r"\b([A-Z]{1,2}\d{1,2})\b")
+
+
+def _mock_ids(text: str, limit: int | None = None) -> list[str]:
+    ids = sorted(dict.fromkeys(_EID_RE.findall(text)))   # de-duped, stable order
+    return ids[:limit] if limit else ids
+
+
+def _mock_response(schema: type[BaseModel], _system: str, user: str, tag: str) -> BaseModel:
+    """Deterministic, offline stand-in for every schema this graph asks for, built
+    from the schema + the actual prompt text -- no network, no API key, used by
+    every test and by `--provider mock` end-to-end runs."""
+    name = schema.__name__
+    if name == "Profile":
+        eid = tag.split(":", 1)[1]
+        return Profile(element_id=eid, roles=["factor"], analytic_use=f"mock analytic use for {eid}",
+                       key_attributes=["mock attribute"], data_quality_notes=["mock note"],
+                       questions=[f"Mock question A about {eid}?", f"Mock question B about {eid}?"])
+    if name == "DBMappingBatch":
+        ids = _mock_ids(user.split("ELEMENTS TO MAP:")[-1])
+        return DBMappingBatch(mappings=[
+            DBMapping(element_id=eid, status="mapped", tables_columns=["mock_table.mock_col"],
+                      notes="mock mapping") for eid in ids])
+    if name == "QuestionBatch":
+        theme = tag.split(":", 1)[1]
+        ids = _mock_ids(user, limit=3) or ["C1"]
+        questions = [Question(text=f"Mock {theme} question {i} using {', '.join(ids)}?", elements=ids,
+                              qtype="descriptive", unit_of_analysis="crash", why_dot_cares="mock")
+                     for i in range(1, QUESTIONS_PER_THEME + 1)]
+        return QuestionBatch(questions=questions)
+    if name == "RepairBatch":
+        items = re.findall(r"-\s*(\w+):\s*(.+?)\n\s*elements=(\[[^\]]*\])", user)
+        repaired = [RepairedQuestion(question_id=qid, question=Question(
+                        text=text, elements=ast.literal_eval(elems), qtype="descriptive",
+                        unit_of_analysis="crash", why_dot_cares="mock repair"))
+                    for qid, text, elems in items]
+        return RepairBatch(repaired=repaired)
+    if name == "VerdictBatch":
+        ids = re.findall(r"-\s*(\w+)\s*\[", user)
+        return VerdictBatch(verdicts=[Verdict(question_id=qid, status="pass", reason="mock pass")
+                                       for qid in ids])
+    if name == "MergedQuestion":
+        m = re.search(r"-\s*(.+?)\s*\(elements=(\[[^\]]*\])\)", user)
+        if not m:
+            return MergedQuestion(text="mock merged question", elements=[], keep_reason="mock")
+        return MergedQuestion(text=m.group(1), elements=ast.literal_eval(m.group(2)), keep_reason="mock merge")
+    raise ValueError(f"mock provider: no generator for schema {name}")
+
+
+def call_model(model_name: str, kind: str, schema: type[BaseModel], system: str, user: str,
+                tag: str) -> tuple[BaseModel | None, str | None, dict, str | None]:
+    """THE place every LLM call happens, across all providers. Returns
+    (parsed, raw_content_if_unparsed, usage, parsing_error)."""
+    temperature, max_tokens = TEMPERATURE[kind], MAX_TOKENS[kind]
+    if PROVIDER == "mock":
+        return _mock_response(schema, system, user, tag), None, {}, None
+    if PROVIDER == "groq":
+        return _invoke_groq(model_name, temperature, max_tokens, schema, system, user)
+    if PROVIDER == "anthropic":
+        return _invoke_anthropic(model_name, temperature, max_tokens, schema, system, user)
+    if PROVIDER == "claude_cli":
+        return _invoke_claude_cli(model_name, temperature, max_tokens, schema, system, user)
+    raise ValueError(f"unknown LLM_PROVIDER: {PROVIDER!r}")
+
+
+_CALL_COUNT = 0
 
 
 def ask(which: Literal["A", "B"], schema: type[BaseModel], system: str, user: str, tag: str) -> BaseModel:
-    """
-    THE place every LLM call happens.
-    prompt | ChatGroq.with_structured_output(schema) -> a validated Pydantic object.
-    Token usage of every call is appended to out/usage.jsonl.
-    """
+    """Cache check -> provider call (one in-call re-ask on bad output) -> cache write.
+    Token usage and timing of every call is appended to out/usage.jsonl."""
+    global _CALL_COUNT
     import hashlib
-    from langchain_core.exceptions import OutputParserException
-    from langchain_core.prompts import ChatPromptTemplate
 
-    # Same prompt asked before (e.g. a node retried after a 429, or a resumed run)? Reuse the answer.
-    key = hashlib.sha1(f"{which}|{schema.__name__}|{system}|{user}".encode()).hexdigest()[:16]
+    from langchain_core.exceptions import OutputParserException
+
+    model_name = MODEL_A if which == "A" else MODEL_B
+    kind = role_of_tag(tag)
+
+    # Same prompt asked before (e.g. a node retried after a 429, or a resumed run)? Reuse
+    # the answer. Keying on provider+model too: switching providers must never reuse
+    # another provider's cached answer.
+    key = hashlib.sha1(f"{PROVIDER}|{model_name}|{schema.__name__}|{system}|{user}".encode()).hexdigest()[:16]
     cached = CALL_CACHE / f"{tag.replace(':', '_')}_{key}.json"
     if cached.exists():
         return schema.model_validate_json(cached.read_text())
 
-    prompt = ChatPromptTemplate.from_messages([("system", "{system}"), ("human", "{user}")])
-    # method="json_schema" (not the "function_calling" default): Groq's gpt-oss models sometimes
-    # answer in plain content instead of the forced tool call that "function_calling" requires,
-    # which Groq then rejects with a 400 ("Tool choice is required, but model did not call a
-    # tool") that the graph's rate-limit retry policy does not catch. json_schema sidesteps the
-    # forced-tool-call path entirely.
-    chain = prompt | llm(which).with_structured_output(schema, method="json_schema", include_raw=True)
+    _CALL_COUNT += 1
+    t0 = time.time()
+    print(f"[{time.strftime('%H:%M:%S')}] {tag} (call {_CALL_COUNT}, {which})")
 
-    try:
-        result = chain.invoke({"system": system, "user": user})
-    except OutputParserException as e:
-        # include_raw=True is supposed to catch parse failures into
-        # result["parsed"]/result["parsing_error"] instead of raising, but some paths
-        # (seen here) raise directly out of invoke() instead. OutputParserException
-        # reliably carries the model's raw (malformed) JSON in .llm_output, so try the
-        # same schema-echo recovery on it before giving up. It's a ValueError subclass,
-        # so if recovery fails too, re-raising still lets RetryPolicy retry as before.
-        parsed = _recover_schema_echo(schema, e.llm_output)
-        if parsed is None:
+    def _call(u: str):
+        try:
+            return call_model(model_name, kind, schema, system, u, tag)
+        except QuotaExceeded:
             raise
-        CALL_CACHE.mkdir(parents=True, exist_ok=True)
-        cached.write_text(parsed.model_dump_json())
-        return parsed
+        except OutputParserException as e:
+            # include_raw=True is supposed to catch parse failures into
+            # parsed/parsing_error instead of raising, but some paths raise directly
+            # out of invoke() instead. OutputParserException reliably carries the
+            # model's raw (malformed) JSON in .llm_output -- try the schema-echo
+            # recovery on it before giving up.
+            recovered = _recover_schema_echo(schema, getattr(e, "llm_output", None))
+            if recovered is not None:
+                return recovered, None, {}, None
+            raise BadOutput(str(e)) from e
+        except Exception as e:
+            if _is_quota_error(e):
+                raise QuotaExceeded(str(e)) from e
+            raise   # genuine rate-limit/timeout/connection errors propagate as-is for is_rate_limit
 
-    usage = getattr(result["raw"], "usage_metadata", None) or {}
+    parsed, raw_content, usage, parsing_error = _call(user)
+    if parsed is None:
+        parsed = _recover_schema_echo(schema, raw_content) if raw_content else None
+    if parsed is None:
+        # one in-call re-ask with the error appended, then give up for good -- no more
+        # minutes-long backoff on a deterministic failure that will just fail again.
+        retry_user = (f"{user}\n\nYour previous answer could not be parsed: {parsing_error}\n"
+                      f"Return ONLY corrected JSON matching the schema, no other text.")
+        parsed, raw_content, usage, parsing_error = _call(retry_user)
+        if parsed is None:
+            parsed = _recover_schema_echo(schema, raw_content) if raw_content else None
+        if parsed is None:
+            raise BadOutput(f"{tag}: could not parse model output after one re-ask: {parsing_error}")
+
+    elapsed = time.time() - t0
     USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
     with USAGE_LOG.open("a") as f:
-        f.write(json.dumps({"t": time.time(), "model": which, "tag": tag,
+        f.write(json.dumps({"t": t0, "model": which, "provider": PROVIDER, "tag": tag,
+                            "elapsed_s": round(elapsed, 1),
                             "in": usage.get("input_tokens"), "out": usage.get("output_tokens")}) + "\n")
+    print(f"[{time.strftime('%H:%M:%S')}] {tag} done in {elapsed:.1f}s "
+          f"(in={usage.get('input_tokens')}, out={usage.get('output_tokens')})")
 
-    parsed = result["parsed"]
-    if parsed is None:
-        parsed = _recover_schema_echo(schema, getattr(result["raw"], "content", None))
-    if parsed is None:  # bad JSON, unrecoverable -> raise so RetryPolicy tries again
-        raise ValueError(f"{tag}: could not parse model output: {result['parsing_error']}")
     CALL_CACHE.mkdir(parents=True, exist_ok=True)
     cached.write_text(parsed.model_dump_json())
     return parsed
@@ -386,9 +657,13 @@ def element_text(e: dict, remarks_chars: int = MAX_REMARKS_CHARS) -> str:
 
 
 def element_brief(e: dict) -> str:
-    """Short version used by the critic (~100-150 tokens)."""
+    """Short version used by the critic/composer/repair prompts (~150-250 tokens):
+    full attribute list plus enough of the real definition that a code can't be
+    mistaken for something it doesn't mean (e.g. D8 used as "curve", V3 as "lead
+    vehicle") -- the profiler's one-line analytic_use summary alone isn't enough."""
     return (f"{e['id']} {e['name']} [{e['level']}] {e['selection']} "
-            f"attrs: {'; '.join(e['attributes'][:25])}")
+            f"attrs: {'; '.join(e['attributes'][:25])}\n"
+            f"  def: {e['definition'][:300]}")
 
 
 # =============================================================================
@@ -466,6 +741,7 @@ def get_db_schema_summary(db_path: str) -> str:
 class State(TypedDict, total=False):
     pdf_path: str
     db_path: str
+    limit_elements: int | None                        # keep only the first N kept elements (sorted by id)
     elements: dict                                   # id -> parsed record
     profiles: Annotated[list[dict], operator.add]    # appended by parallel profilers
     db_mappings: dict                                # element_id -> DBMapping dict
@@ -486,6 +762,9 @@ class State(TypedDict, total=False):
 def parse_mmucc(state: State) -> dict:
     elements = parse_pdf(state.get("pdf_path") or DEFAULT_PDF_PATH)
     kept = {k: v for k, v in elements.items() if k not in SKIP_ELEMENTS}
+    limit = state.get("limit_elements")
+    if limit:
+        kept = {k: kept[k] for k in sorted(kept)[:limit]}
     print(f"[parse] {len(elements)} elements found, {len(kept)} kept for analysis")
     return {"elements": kept, "repair_round": 0}
 
@@ -540,10 +819,24 @@ ONLY the ID (e.g. "P9", not "P9 EMS Response Agency") into the element_id field 
 Return exactly one verdict per element listed."""
 
 
+def _valid_table_columns(schema: str) -> set[str]:
+    """The 'table: col1, col2, ...' schema summary, as a set of 'table.column' strings
+    -- used to drop any db_grounder output that invents a column not actually there."""
+    valid = set()
+    for line in schema.splitlines():
+        if ":" not in line:
+            continue
+        table, cols = line.split(":", 1)
+        table = table.strip()
+        valid |= {f"{table}.{c.strip()}" for c in cols.split(",") if c.strip()}
+    return valid
+
+
 def db_grounder(state: State) -> dict:
     by_id = {p["element_id"]: p for p in state["profiles"]}
     elements = state["elements"]
     schema = get_db_schema_summary(state.get("db_path") or DEFAULT_DB_PATH)
+    valid_cols = _valid_table_columns(schema)
     ids = sorted(elements.keys())
     mappings: dict[str, dict] = {}
 
@@ -560,7 +853,18 @@ def db_grounder(state: State) -> dict:
             tag=f"dbmap:{i}",
         )
         for m in out.mappings:
-            mappings[m.element_id] = m.model_dump()
+            d = m.model_dump()
+            kept = [c for c in d["tables_columns"] if c in valid_cols]
+            dropped = [c for c in d["tables_columns"] if c not in valid_cols]
+            if dropped:
+                d["notes"] = (d["notes"] + f" [dropped invented column(s) not in schema: "
+                             f"{', '.join(sorted(dropped))}]").strip()
+            d["tables_columns"] = kept
+            if not kept and d["status"] == "mapped":
+                d["status"] = "partial"
+            elif not kept and d["status"] == "partial":
+                d["status"] = "not_collected"
+            mappings[m.element_id] = d
 
     for eid in ids:  # model skipped one in its batch response -> don't silently treat as mapped
         mappings.setdefault(eid, {
@@ -598,9 +902,14 @@ def theme_of(eid: str) -> str:
     return {"D": "driver", "P": "occupant", "NM": "non_motorist"}[prefix]
 
 
-def compact_profile(p: dict, db_mappings: dict | None = None) -> str:
+def compact_profile(p: dict, elements: dict, db_mappings: dict | None = None) -> str:
     base = (f"{p['element_id']} {p['name']} [{p['level']}] roles={','.join(p['roles'])} "
             f"| {p['analytic_use']} | key: {'; '.join(p['key_attributes'])}")
+    e = elements.get(p["element_id"])
+    if e:
+        # the profiler's one-line analytic_use + 6 key_attributes isn't enough context
+        # for the composer to use a code correctly -- give it the real definition too.
+        base += f"\n  def: {e['definition'][:300]}\n  attrs: {'; '.join(e['attributes'][:25])}"
     m = (db_mappings or {}).get(p["element_id"])
     if m:
         if m["status"] == "not_collected":
@@ -613,8 +922,10 @@ def compact_profile(p: dict, db_mappings: dict | None = None) -> str:
 COMPOSER_SYSTEM = """You write analysis questions that a state DOT safety office would ask of its crash data.
 Each question must be answerable with the MMUCC elements listed (plus, if truly needed, outside
 exposure data such as traffic volume or VMT — say so in the question).
-Good questions combine an OUTCOME with a FACTOR and a SLICE, e.g.
-"Among fatal and serious-injury crashes at night on unlit roads, what share were run-off-road on curves, by county?"
+Good questions combine an OUTCOME with a FACTOR and a SLICE, where every condition maps to one of
+the element IDs given, e.g.
+"Among crashes with a person P7 = (K) Fatal Injury or (A) Suspected Serious Injury on V28 = Curve
+Left or Curve Right, what share had C11 = Dark – Not Lighted, by C5 county?"
 Rules:
 - Use only the element IDs given. Copy attribute values exactly.
 - Each element is tagged with its status in the live database (DB: ...). Prefer elements tagged
@@ -628,6 +939,10 @@ For each question, apply the reviewer's reason and fix hint, keep the original i
 and return it with the same question_id. Use only element IDs and attribute values shown."""
 
 
+def _normalize_for_dedup(text: str) -> str:
+    return re.sub(r"[^\w\s]", "", text.lower()).strip()
+
+
 def question_composer(state: State) -> dict:
     db_mappings = state.get("db_mappings", {})
 
@@ -637,7 +952,7 @@ def question_composer(state: State) -> dict:
         repaired = []
         for i in range(0, len(items), CRITIC_BATCH):
             chunk = items[i:i + CRITIC_BATCH]
-            ids = {eid for it in chunk for eid in it["question"]["elements"]}
+            ids = sorted({eid for it in chunk for eid in it["question"]["elements"]})
             briefs = "\n".join(element_brief(state["elements"][x]) for x in ids if x in state["elements"])
             listing = "\n".join(
                 f"- {it['question']['id']}: {it['question']['text']}\n  elements={it['question']['elements']}"
@@ -653,20 +968,39 @@ def question_composer(state: State) -> dict:
 
     # ----- first pass: one call per theme -----
     by_id = {p["element_id"]: p for p in state["profiles"]}
-    anchors = [by_id[a] for a in ANCHORS if a in by_id]
-    candidates, n = [], 0
+    anchors = [by_id[a] for a in sorted(ANCHORS) if a in by_id]
+    outcomes = sorted((p for p in state["profiles"] if "outcome" in p["roles"]),
+                       key=lambda p: p["element_id"])[:6]
+    candidates, n, seen = [], 0, set()
     for theme, desc in THEMES.items():
         group = [p for p in state["profiles"] if theme_of(p["element_id"]) == theme]
-        outcomes = [p for p in state["profiles"] if "outcome" in p["roles"]][:6]
-        pool = {p["element_id"]: p for p in group + anchors + outcomes}.values()
+        pool = sorted({p["element_id"]: p for p in group + anchors + outcomes}.values(),
+                      key=lambda p: p["element_id"])
         user = (f"THEME: {desc}\n\nELEMENTS YOU MAY USE:\n" +
-                "\n".join(compact_profile(p, db_mappings) for p in pool) +
+                "\n".join(compact_profile(p, state["elements"], db_mappings) for p in pool) +
                 f"\n\nWrite {QUESTIONS_PER_THEME} questions focused on this theme.")
         batch: QuestionBatch = ask("B", QuestionBatch, COMPOSER_SYSTEM, user, tag=f"compose:{theme}")
+
+        # A repetition loop can return far more than asked (seen in practice: 107
+        # returned for 61 unique). Dedupe within the batch first, THEN cap, so the cap
+        # doesn't truncate before the duplicates are gone; then dedupe again across themes.
+        local_seen, deduped = set(), []
         for q in batch.questions:
+            norm = _normalize_for_dedup(q.text)
+            if norm in local_seen:
+                continue
+            local_seen.add(norm)
+            deduped.append(q)
+        kept = 0
+        for q in deduped[:QUESTIONS_PER_THEME]:
+            norm = _normalize_for_dedup(q.text)
+            if norm in seen:
+                continue
+            seen.add(norm)
             n += 1
+            kept += 1
             candidates.append(q.model_dump() | {"id": f"q{n:03d}", "theme": theme})
-        print(f"[compose] {theme}: {len(batch.questions)} questions")
+        print(f"[compose] {theme}: {len(batch.questions)} returned, {kept} kept after cap+dedupe")
     return {"candidates": candidates}
 
 
@@ -684,40 +1018,102 @@ EXPOSURE_WORDS = {
 }
 HIERARCHY = re.compile(r"hierarch|precedence|higher on the list|select one", re.I)
 
+# dashes/quotes the PDF and the model don't always agree on, normalized to one form
+# before comparing attribute values -- fixes false positives like "In Painted Cycle
+# Lane" (en dash vs hyphen) or "Working Motor Vehicle" (curly vs straight quote).
+_DASH_QUOTE = str.maketrans({
+    "–": "-", "—": "-", "‑": "-",
+    "‘": "'", "’": "'", "“": '"', "”": '"',
+})
+
+
+def _normalize_value(v: str) -> str:
+    v = v.translate(_DASH_QUOTE).lower().strip()
+    v = re.sub(r"\s*\([^)]*\)\s*$", "", v)   # strip a trailing parenthetical, e.g. "(e.g., guardrail, ...)"
+    return re.sub(r"\s+", " ", v).strip()
+
+
+# "V28 = Curve Left" / "P7 ≠ (K) Fatal Injury" etc, scanned out of the question TEXT
+# itself -- attribute_refs alone can validate while the text still says something else.
+_CODE_VALUE_RE = re.compile(r"\b([A-Z]{1,2}\d{1,2})\s*(=|≠)\s*([^,.;]+?)(?=,|\.|;|$)")
+
+
+def _check_code_value_mentions(text: str, elements: dict) -> list[str]:
+    problems = []
+    for code, _op, value_phrase in _CODE_VALUE_RE.findall(text):
+        if code not in elements:
+            problems.append(f"{code} referenced in question text but not in elements")
+            continue
+        norm_to_orig = {_normalize_value(a): a for a in elements[code]["attributes"]}
+        for part in re.split(r"\s+or\s+|\s+and\s+", value_phrase, flags=re.I):
+            part = re.sub(r"^\(?[A-Za-z0-9]{1,2}\)?\s*", "", part.strip())  # drop a leading "(K)" selection code
+            if not part:
+                continue
+            nv = _normalize_value(part)
+            if nv in norm_to_orig or any(nv in k or k in nv for k in norm_to_orig):
+                continue
+            close = difflib.get_close_matches(nv, list(norm_to_orig.keys()), n=1, cutoff=0.8)
+            suggestion = norm_to_orig[close[0]] if close else None
+            problems.append(f"{code} = '{part}' in question text is not an attribute of {code}"
+                            + (f"; closest is '{suggestion}'" if suggestion else ""))
+    return problems
+
+
+_P7_FILTER_RE = re.compile(r"P7\s*(?:=|≠)\s*\(?([A-Z])\)?", re.I)
+_VEHICLE_ROLE_WORDS = re.compile(r"\blead vehicle\b|\bstruck vehicle\b", re.I)
+
 
 def code_checks(q: dict, elements: dict, db_mappings: dict | None = None) -> dict:
     """validate_refs + check_join_path + get_edit_rules + external_data + db grounding, all in Python."""
     problems, notes = [], []
-    for eid in q["elements"]:
+    eids = q["elements"]
+    for eid in eids:
         if eid not in elements:
             problems.append(f"element {eid} does not exist (or was excluded)")
     for ref in q.get("attribute_refs", []):
         e = elements.get(ref["element_id"])
         if not e:
             continue
-        valid = [a.lower() for a in e["attributes"]]
+        norm_to_orig = {_normalize_value(a): a for a in e["attributes"]}
         for v in ref["values"]:
-            if v.lower() not in valid:
-                close = difflib.get_close_matches(v, e["attributes"], n=1, cutoff=0.5)
-                problems.append(f"'{v}' is not an attribute of {e['id']}"
-                                + (f"; closest is '{close[0]}'" if close else ""))
+            nv = _normalize_value(v)
+            if nv in norm_to_orig:
+                continue
+            close = difflib.get_close_matches(nv, list(norm_to_orig.keys()), n=1, cutoff=0.8)
+            suggestion = norm_to_orig[close[0]] if close else None
+            problems.append(f"'{v}' is not an attribute of {e['id']}"
+                            + (f"; closest is '{suggestion}'" if suggestion else ""))
+    problems += _check_code_value_mentions(q["text"], elements)
+
     # join path: person-level outcome analysed per crash needs an aggregation rule
-    levels = {elements[x]["level"] for x in q["elements"] if x in elements}
+    levels = {elements[x]["level"] for x in eids if x in elements}
     if q["unit_of_analysis"] == "crash" and levels & {"Person", "Non-Motorist"}:
         notes.append("person-level data at crash level: define the rule (e.g. most severe injury in the crash)")
     if "Non-Motorist" in levels and "Vehicle" in levels:
         notes.append("link non-motorist to the striking vehicle through NM1")
-    for eid in q["elements"]:
+    for eid in eids:
         e = elements.get(eid)
         if e and HIERARCHY.search(e["remarks"] + e["selection"]):
             notes.append(f"{eid} uses a single-select/hierarchy rule; check whether it biases this comparison")
+
+    # cheap pre-critic flags: cases that look plausible on paper but don't actually hold together
+    if "V42" in eids and any(e.startswith("NM") for e in eids):
+        notes.append("V42 (underride/override) paired with a non-motorist element NM* -- confirm these can co-occur")
+    filtered_p7 = {m.upper() for m in _P7_FILTER_RE.findall(q["text"])}
+    if filtered_p7 and "K" not in filtered_p7 and re.search(r"fatal(ity)?\s+(share|rate|proportion)",
+                                                              q["text"], re.I):
+        notes.append("P7 is filtered to a non-fatal severity but the question also asks for a fatality share")
+    if _VEHICLE_ROLE_WORDS.search(q["text"]) and ({"V3", "V42"} & set(eids)):
+        notes.append("'lead vehicle'/'struck vehicle' wording used with V3/V42 -- confirm the element's "
+                     "definition actually describes vehicle role, not just type/damage")
+
     text = q["text"].lower()
     needs = [src for pat, src in EXPOSURE_WORDS.items() if re.search(pat, text)]
 
     # DB grounding: an element the live database simply doesn't have is just as "needs outside
     # data" as VMT or population would be -- the question isn't wrong, it just can't run as-is.
     if db_mappings:
-        for eid in q["elements"]:
+        for eid in eids:
             m = db_mappings.get(eid)
             if m and m["status"] == "not_collected":
                 name = elements.get(eid, {}).get("name", eid)
@@ -733,6 +1129,15 @@ For each question decide:
 - repairable: a real problem that a rewrite can fix (wrong element, biased comparison from a
   hierarchy/single-select rule, wrong unit of analysis, vague wording). Give a specific fix_hint.
 - reject: not answerable or not useful even after a rewrite.
+Reject or repair, in particular, when:
+- any code is used for a meaning its definition does not support (check the element's def, not
+  just its name -- e.g. a curve-related question must cite a roadway-alignment element, not a
+  driver-vision element that happens to mention curves in passing).
+- the question combines elements that cannot co-occur (e.g. a non-motorist with a vehicle
+  underride/override element; a question that both filters P7 to one severity and separately
+  measures an outcome for a different severity).
+- a question's filter and its outcome refer to different people or vehicles (e.g. "struck
+  vehicle" vs "lead vehicle") without saying how the two are linked.
 Use the automated check notes provided; they come from the guideline itself and from matching
 elements against the live database schema."""
 
@@ -862,7 +1267,18 @@ def organizer(state: State) -> dict:
             listing = "\n".join(f"- {m['text']} (elements={m['elements']})" for m in members)
             merged: MergedQuestion = ask("A", MergedQuestion, MERGE_SYSTEM, listing,
                                          tag=f"merge:{base['id']}")
-            text, elements = merged.text, merged.elements
+            # the merge is a fresh LLM answer that never went through grounding_critic --
+            # run the same code checks on it, and fall back to the best original member
+            # (base) rather than ship an unchecked merge.
+            merged_problems = code_checks(
+                {"elements": merged.elements, "text": merged.text,
+                 "unit_of_analysis": base["unit_of_analysis"], "attribute_refs": []},
+                state["elements"], db_mappings)["problems"]
+            if merged_problems:
+                print(f"[organize] merge for {base['id']} failed code_checks "
+                      f"({'; '.join(merged_problems)}); keeping original")
+            else:
+                text, elements = merged.text, merged.elements
         ids = [m["id"] for m in members]
         needs = sorted({n for m in members for n in m["checks"]["needs_data"]})
         db_cols = sorted({c for e in elements for c in db_mappings.get(e, {}).get("tables_columns", [])})
@@ -907,17 +1323,16 @@ def export_bank(state: State) -> dict:
 # =============================================================================
 # 7. The graph
 # =============================================================================
-
-def is_rate_limit(err: Exception) -> bool:
-    return "429" in str(err) or "rate limit" in str(err).lower() or isinstance(err, ValueError)
+# is_rate_limit is defined in section 3, next to the provider call helpers it classifies.
 
 
 def build_graph(checkpointer=None):
     from langgraph.graph import END, START, StateGraph
     from langgraph.types import RetryPolicy
 
-    wait_out_429 = RetryPolicy(max_attempts=5, initial_interval=30, backoff_factor=2,
-                               max_interval=300, retry_on=is_rate_limit)
+    # The only retry layer: every client already has max_retries=0 (section 3).
+    wait_out_429 = RetryPolicy(max_attempts=4, initial_interval=20, max_interval=180,
+                               retry_on=is_rate_limit)
     g = StateGraph(State)
     g.add_node("parse_mmucc", parse_mmucc)
     g.add_node("element_profiler", element_profiler, retry_policy=wait_out_429)
@@ -966,7 +1381,25 @@ def _after_run(result: dict):
               f"  python mmucc_graph.py review --file {draft}")
 
 
+LAST_THREAD_FILE = OUT_DIR / "last_thread.txt"
+
+
+def _new_thread_id() -> str:
+    return "mmucc-" + time.strftime("%Y%m%d-%H%M%S")
+
+
+def _resolve_thread_id(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    if LAST_THREAD_FILE.exists():
+        return LAST_THREAD_FILE.read_text().strip()
+    raise SystemExit(f"no prior run found ({LAST_THREAD_FILE} missing) -- run `run` first, or pass --thread")
+
+
 def main():
+    global PROVIDER
+    import shutil
+
     from langgraph.checkpoint.sqlite import SqliteSaver
     from langgraph.types import Command
 
@@ -975,18 +1408,41 @@ def main():
     ap.add_argument("--pdf", default=DEFAULT_PDF_PATH)
     ap.add_argument("--db", default=DEFAULT_DB_PATH, help="Path to the live crash_reports .duckdb file")
     ap.add_argument("--file")
+    ap.add_argument("--provider", choices=["mock", "groq", "anthropic", "claude_cli"],
+                     default=os.getenv("LLM_PROVIDER", "groq"))
+    ap.add_argument("--limit-elements", type=int, default=None,
+                     help="Only profile the first N kept elements, sorted by id (fast test runs).")
+    ap.add_argument("--fresh", action="store_true", help="Delete cache/calls/ before running.")
+    ap.add_argument("--thread", help="Explicit thread id for resume/review (default: the last run's).")
     args = ap.parse_args()
 
-    cfg = {"configurable": {"thread_id": THREAD_ID}, "max_concurrency": 2}
-    with SqliteSaver.from_conn_string(CHECKPOINT_DB) as cp:
-        app = build_graph(cp)
-        if args.cmd == "run":
-            result = app.invoke({"pdf_path": args.pdf, "db_path": args.db}, cfg)
-        elif args.cmd == "resume":            # continue after a quota stop or crash
-            result = app.invoke(None, cfg)
-        else:                                 # finish after your review
-            result = app.invoke(Command(resume=json.loads(Path(args.file).read_text())), cfg)
-        _after_run(result)
+    PROVIDER = args.provider
+    if args.fresh and CALL_CACHE.exists():
+        shutil.rmtree(CALL_CACHE)
+
+    OUT_DIR.mkdir(exist_ok=True)
+    # Every `run` gets its own thread: THREAD_ID used to be one constant shared by every
+    # run, so a second `run` silently appended onto the first one's operator.add-reduced
+    # profiles/accepted/rejected instead of starting a clean bank.
+    thread_id = _new_thread_id() if args.cmd == "run" else _resolve_thread_id(args.thread)
+    cfg = {"configurable": {"thread_id": thread_id}, "max_concurrency": 2}
+    print(f"[thread] {thread_id} (provider={PROVIDER})")
+
+    try:
+        with SqliteSaver.from_conn_string(CHECKPOINT_DB) as cp:
+            app = build_graph(cp)
+            if args.cmd == "run":
+                LAST_THREAD_FILE.write_text(thread_id)
+                result = app.invoke({"pdf_path": args.pdf, "db_path": args.db,
+                                     "limit_elements": args.limit_elements}, cfg)
+            elif args.cmd == "resume":            # continue after a quota stop or crash
+                result = app.invoke(None, cfg)
+            else:                                 # finish after your review
+                result = app.invoke(Command(resume=json.loads(Path(args.file).read_text())), cfg)
+            _after_run(result)
+    except QuotaExceeded as e:
+        print(f"\nStopped cleanly: provider quota hit ({e}).\nResume later with:\n"
+              f"  python {Path(__file__).name} resume --thread {thread_id}")
 
 
 if __name__ == "__main__":

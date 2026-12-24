@@ -1,0 +1,31 @@
+# Crash Copilot – Python dependencies
+# Tested with Python 3.12. Install with:  pip install -r requirements.txt
+
+# --- Agent framework ---
+langchain==1.4.6
+langchain-core==1.6.12
+langgraph==1.2.16
+langgraph-cli[inmem]==0.4.43      # gives the `langgraph dev` command and LangGraph Studio
+langsmith==0.14.11                # tracing (optional, but on by default if LANGSMITH_TRACING=true)
+
+# --- Language models ---
+langchain-claude-cli==1.2.1       # default model: runs Claude through the Claude Code CLI
+claude-agent-sdk==0.2.184
+langchain-groq==1.1.3             # optional: PLANNER_MODEL=groq
+langchain-anthropic==1.7.6        # optional: PLANNER_MODEL=anthropic
+
+# --- Data ---
+duckdb==1.5.6
+pandas==2.3.3
+pydantic==2.14.4
+huggingface_hub==2.4.0            # downloads the database (get_database.py)
+
+# --- Utilities ---
+python-dotenv==1.2.4
+requests==2.34.2                  # news agent (NewsAPI)
+
+# --- Optional: only for the older MMUCC question generator (src/mmucc_graph.py) ---
+# pymupdf
+# sentence-transformers
+# scikit-learn
+# sqlalchemy

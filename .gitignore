@@ -4,3 +4,10 @@
 __pycache__/
 *.pyc
 .DS_Store
+cache/
+out/
+mmucc_run.db
+*.duckdb
+.pytest_cache/
+groq.txt
+src/Traffic Data/
