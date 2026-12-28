@@ -8,6 +8,7 @@ from langchain.agents import create_agent
 
 from agents.claude_cli_patches import model, CleanModelOutputMiddleware
 from agents.planner import current_result_tables as planner_result_tables
+from agents.analysis import current_result_tables as analysis_result_tables
 from prompts import CAUSAL_CHECK_PROMPT, SCOPE_CHECK_PROMPT
 
 number_pattern = re.compile(r"\d[\d,]*\.?\d*")
@@ -71,7 +72,9 @@ def run_checks(state: dict) -> dict:
     """
     
     draft = state.get("draft", "")
-    tables = planner_result_tables
+    # The analysed tables hold numbers the narrator may quote (pct,
+    # baseline_pct, diff_points) that are not in the planner's raw tables.
+    tables = list(planner_result_tables) + list(analysis_result_tables)
     problems = []
 
     unmatched_numbers = numbers_check(draft, tables)

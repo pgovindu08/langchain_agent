@@ -2,40 +2,24 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import json
+
 import pandas as pd
 
-from langchain.agents import create_agent
-from langchain.tools import tool
-from langchain_core.messages import ToolMessage
-
-from agents.claude_cli_patches import model, CleanModelOutputMiddleware
+from agents.claude_cli_patches import model
+from agents.json_calls import ask_for_json
 from agents.planner import current_result_tables as planner_result_tables
-from agents.weather import weather_agent
-from agents.news_article import news_agent
+from agents.weather import run_weather
+from agents.news_article import run_news
 from prompts import ANALYSIS_PROMPT
 
 MIN_GROUP_SIZE = 30
+PREVIEW_ROWS = 20
 
-# Holds the planner's result tables for the one run_analysis call in
-# progress. Tools take a plain table_index instead of a DataFrame (the model
-# can't construct one), and update this list in place so later tool calls in
-# the same turn see the columns an earlier call added.
+# The analysed copies of the planner's result tables for the question in
+# progress. Updated in place (never rebound), so other modules that import
+# this list (agents/checks.py) always see the current tables.
 current_result_tables: list[pd.DataFrame] = []
-
-
-def describe_table(index: int, df: pd.DataFrame) -> str:
-    return f"[{index}] columns={list(df.columns)} rows={len(df)}"
-
-
-@tool
-def list_result_tables() -> str:
-    """
-    Lists the available result tables by index, with their columns and
-    row count. Always call this first to see what you have to work with.
-    """
-    if not current_result_tables:
-        return "No result tables available."
-    return "\n".join(describe_table(i, df) for i, df in enumerate(current_result_tables))
 
 
 def add_shares(df: pd.DataFrame, outcome_col: str = "with_outcome", count_col: str = "crashes") -> pd.DataFrame:
@@ -45,19 +29,6 @@ def add_shares(df: pd.DataFrame, outcome_col: str = "with_outcome", count_col: s
     out = df.copy()
     out["pct"] = (100.0 * out[outcome_col] / out[count_col]).round(1)
     return out
-
-
-@tool
-def add_shares_tool(table_index: int, outcome_col: str = "with_outcome", count_col: str = "crashes") -> str:
-    """
-    Adds a 'pct' column (outcome_col / count_col) to the table at
-    table_index. Use when a table has one row per group with an outcome
-    count and a total count.
-    """
-    df = current_result_tables[table_index]
-    updated = add_shares(df, outcome_col, count_col)
-    current_result_tables[table_index] = updated
-    return updated.to_csv(index=False)
 
 
 def compare_to_baseline(
@@ -76,21 +47,6 @@ def compare_to_baseline(
     return out
 
 
-@tool
-def compare_to_baseline_tool(
-    table_index: int, pct_col: str = "pct", count_col: str = "crashes", outcome_col: str = "with_outcome"
-) -> str:
-    """
-    Adds 'baseline_pct' (the overall rate across every group combined) and
-    'diff_points' (each group's distance from that baseline) to the table at
-    table_index. Needs add_shares_tool to have run on it first.
-    """
-    df = current_result_tables[table_index]
-    updated = compare_to_baseline(df, pct_col, count_col, outcome_col)
-    current_result_tables[table_index] = updated
-    return updated.to_csv(index=False)
-
-
 def flag_small_groups(df: pd.DataFrame, count_col: str = "crashes", min_n: int = MIN_GROUP_SIZE) -> pd.DataFrame:
     """Marks groups too small to trust, so the narrator can caveat them."""
     if count_col not in df.columns:
@@ -100,33 +56,12 @@ def flag_small_groups(df: pd.DataFrame, count_col: str = "crashes", min_n: int =
     return out
 
 
-@tool
-def flag_small_groups_tool(table_index: int, count_col: str = "crashes", min_n: int = MIN_GROUP_SIZE) -> str:
-    """Marks rows in the table at table_index as 'small_group' when count_col
-    is below min_n (default 30), so a conclusion about them can be flagged
-    as uncertain."""
-    df = current_result_tables[table_index]
-    updated = flag_small_groups(df, count_col, min_n)
-    current_result_tables[table_index] = updated
-    return updated.to_csv(index=False)
-
-
 def top_and_bottom(df: pd.DataFrame, count_col: str = "crashes", n: int = 3) -> pd.DataFrame:
     """The highest and lowest groups, for tables too long to show in full."""
     if count_col not in df.columns or len(df) <= 2 * n:
         return df
     sorted_df = df.sort_values(count_col, ascending=False)
     return pd.concat([sorted_df.head(n), sorted_df.tail(n)])
-
-
-@tool
-def top_and_bottom_tool(table_index: int, count_col: str = "crashes", n: int = 3) -> str:
-    """Cuts the table at table_index down to its highest and lowest n groups
-    by count_col, for tables too long to show in full."""
-    df = current_result_tables[table_index]
-    updated = top_and_bottom(df, count_col, n)
-    current_result_tables[table_index] = updated
-    return updated.to_csv(index=False)
 
 
 def trend(df: pd.DataFrame, year_col: str = "year", value_col: str = "crashes") -> pd.DataFrame:
@@ -140,94 +75,90 @@ def trend(df: pd.DataFrame, year_col: str = "year", value_col: str = "crashes") 
     return out
 
 
-@tool
-def trend_tool(table_index: int, year_col: str = "year", value_col: str = "crashes") -> str:
-    """Adds 'change_from_prior_year' to the table at table_index, if it has
-    an explicit year column. 2026 only has January-March data."""
-    df = current_result_tables[table_index]
-    updated = trend(df, year_col, value_col)
-    current_result_tables[table_index] = updated
-    return updated.to_csv(index=False)
+def describe_table(index: int, df: pd.DataFrame) -> str:
+    return f"[{index}] columns={list(df.columns)} rows={len(df)}"
 
 
-@tool
-def ask_weather_agent(question: str) -> str:
-    """Hands a question to the dedicated weather agent (which has its own
-    tools for per-crash weather, and weather-vs-severity and
-    weather-vs-crash-rate comparisons) and returns its findings as text."""
-    result = weather_agent.invoke({"messages": [{"role": "user", "content": question}]})
-    return result["messages"][-1].content
+# The stats the model may ask for, by name. The model never runs these
+# itself: it names them in a JSON reply and run_analysis() runs them.
+STATS_FUNCTIONS = {
+    "add_shares": add_shares,
+    "compare_to_baseline": compare_to_baseline,
+    "flag_small_groups": flag_small_groups,
+    "top_and_bottom": top_and_bottom,
+    "trend": trend,
+}
 
 
-@tool
-def ask_news_agent(question: str) -> str:
-    """Hands a question to the dedicated news agent (which searches real news
-    coverage via newsapi.org) and returns what it found as text. Use this for
-    real-world qualitative context -- e.g. a specific notable crash that was
-    reported on, a new safety law, road construction -- never as a source of
-    crash statistics, which must come from the database instead."""
-    result = news_agent.invoke({"messages": [{"role": "user", "content": question}]})
-    return result["messages"][-1].content
+def table_overview() -> str:
+    """Short description of each result table, with a few preview rows, for the model."""
+    lines = []
+    for index, df in enumerate(current_result_tables):
+        lines.append(describe_table(index, df))
+        lines.append(df.head(10).to_csv(index=False))
+    return "\n".join(lines)
 
 
-ANALYSIS_TOOLS = [
-    list_result_tables,
-    add_shares_tool,
-    compare_to_baseline_tool,
-    flag_small_groups_tool,
-    top_and_bottom_tool,
-    trend_tool,
-    ask_weather_agent,
-    ask_news_agent,
-]
-
-analysis_agent = create_agent(
-    model,
-    system_prompt=ANALYSIS_PROMPT,
-    tools=ANALYSIS_TOOLS,
-    middleware=[CleanModelOutputMiddleware(tools=ANALYSIS_TOOLS)],
-)
-
-
-def extract_tool_outputs(messages: list, tool_name: str) -> list[str]:
-    """Pulls every result a given tool returned, matching each AIMessage
-    tool_call by id to its ToolMessage reply -- same approach as
-    extract_run_query_history in agents/planner.py."""
-    call_ids = {
-        call["id"]
-        for message in messages
-        for call in (getattr(message, "tool_calls", None) or [])
-        if call.get("name") == tool_name
-    }
-    return [
-        message.content
-        for message in messages
-        if isinstance(message, ToolMessage) and message.tool_call_id in call_ids
-    ]
+def run_stat(name: str, table_index, args: dict) -> str:
+    """Run one named stat on one table, in place. Returns a short note."""
+    function = STATS_FUNCTIONS.get(name)
+    if function is None:
+        return f"Unknown stat '{name}'."
+    if not isinstance(table_index, int) or not 0 <= table_index < len(current_result_tables):
+        return f"{name}: no table at index {table_index}."
+    try:
+        current_result_tables[table_index] = function(current_result_tables[table_index], **(args or {}))
+    except TypeError as error:
+        return f"{name}: wrong arguments ({error})."
+    except Exception as error:
+        return f"{name} failed: {error}"
+    return f"{name} on table [{table_index}]"
 
 
 def run_analysis(state: dict) -> dict:
-    """Lets the analysis agent compute whatever stats are relevant from the
-    planner's result tables, and call the weather or news agents itself when
-    it judges either could be relevant -- rather than deciding that with a
-    fixed keyword list before the agent ever sees the question."""
-    global current_result_tables
-    # Copy so the stats tools' in-place mutations never touch the planner's
-    # own full result tables.
-    current_result_tables = [df.copy() for df in planner_result_tables]
+    """Compute descriptive stats on the planner's result tables, and get
+    weather or news context only when the model asks for it.
+
+    One model call with no tools: the model replies with JSON naming the
+    stats to run and, if needed, a question for the weather and/or news
+    step. Our code runs everything; the findings are the updated tables.
+    """
+    current_result_tables.clear()
+    current_result_tables.extend(df.copy() for df in planner_result_tables)
+
+    if not current_result_tables:
+        return {"findings": "", "weather_findings": "", "news_findings": ""}
 
     content = (
         f"Question: {state.get('question', '')}\n"
-        f"Category: {state.get('categories', '')}\n\n"
-        "Use your tools to compute whatever descriptive stats are relevant, call "
-        "ask_weather_agent if weather could plausibly be linked to this question, and call "
-        "ask_news_agent if real-world news context would help (e.g. a specific notable crash, "
-        "a new safety law or campaign). Then write your findings summary."
+        f"Category: {state.get('categories', '')}\n"
+        f"Analysis type: {state.get('analysis_type', '')}\n\n"
+        f"Result tables:\n{table_overview()}"
     )
-    result = analysis_agent.invoke({"messages": [{"role": "user", "content": content}]})
+    plan = ask_for_json(model, ANALYSIS_PROMPT, content, label="analysis")
 
-    findings = result["messages"][-1].content
-    weather_findings = "\n\n".join(extract_tool_outputs(result["messages"], "ask_weather_agent"))
-    news_findings = "\n\n".join(extract_tool_outputs(result["messages"], "ask_news_agent"))
+    notes = []
+    for step in plan.get("stats") or []:
+        if isinstance(step, dict):
+            args = step.get("args") if isinstance(step.get("args"), dict) else {}
+            notes.append(run_stat(str(step.get("name", "")), step.get("table_index"), args))
 
-    return {"findings": findings, "weather_findings": weather_findings, "news_findings": news_findings}
+    findings_parts = []
+    if notes:
+        findings_parts.append("Stats run: " + "; ".join(notes))
+    for index, df in enumerate(current_result_tables):
+        findings_parts.append(
+            f"Table [{index}] ({len(df)} rows, first {PREVIEW_ROWS} shown):\n"
+            f"{df.head(PREVIEW_ROWS).to_csv(index=False)}"
+        )
+
+    weather_question = plan.get("weather_question")
+    news_question = plan.get("news_question")
+    weather_findings = run_weather(str(weather_question)) if weather_question else ""
+    news_findings = run_news(str(news_question)) if news_question else ""
+
+    return {
+        "findings": "\n\n".join(findings_parts),
+        "weather_findings": weather_findings,
+        "news_findings": news_findings,
+    }

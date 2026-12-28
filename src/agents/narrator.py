@@ -14,6 +14,14 @@ narrator_agent = create_agent(
 )
 
 
+def format_sql(queries: list[str]) -> str:
+    """Each query as plain text in its own block, so the narrator sees the
+    exact SQL that ran (not a Python list with escaped quotes and newlines)."""
+    if not queries:
+        return "(no SQL was run)"
+    return "\n\n".join(f"Query {i}:\n{query.strip()}" for i, query in enumerate(queries, start=1))
+
+
 def run_narrator(state: dict) -> dict:
     """Writes the draft answer from only what's in the state -- the narrator
     has no tools, so everything it needs must already be in this message."""
@@ -25,7 +33,7 @@ def run_narrator(state: dict) -> dict:
 
     content = (
         f"Question: {state.get('question', '')}\n\n"
-        f"SQL used: {state.get('sql', [])}\n\n"
+        f"SQL used:\n{format_sql(state.get('sql', []))}\n\n"
         f"Results:\n{state.get('results', [])}\n\n"
         f"Descriptive-stats findings:\n{state.get('findings', '')}\n\n"
         f"Weather findings:\n{state.get('weather_findings', '')}\n\n"

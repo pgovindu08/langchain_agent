@@ -2,12 +2,14 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agents.claude_cli_patches import model, CleanModelOutputMiddleware
-from langchain.agents import create_agent
-from langchain.tools import tool
-from db import data_connection
-from prompts import WEATHER_PROMPT
 import json
+
+from agents.claude_cli_patches import model
+from agents.json_calls import ask_for_json, ask_for_text
+from db import data_connection
+from prompts import WEATHER_PROMPT, WEATHER_SUMMARY_PROMPT
+
+MAX_WEATHER_LOOKUPS = 3
 
 # Shared thresholds every condition check below uses, so "rain" etc mean the
 # same thing everywhere. Units match crash_weather (°F, inches, mph) --
@@ -48,9 +50,10 @@ END
 
 
 # Goes to the crash_weather table in the database and queries weather data for specific crash incidents to get weather on them
-@tool
 def get_weather_data(crash_id: str) -> str:
     """Gets weather data for a certain crash that happens at a time and gives info on what weather factors could have caused the crash from the table crash_weather in the database"""
+    if not str(crash_id).strip().isdigit():
+        return "A crash id must be a number."
     df_crash_weather = data_connection.sql_query(f"""
     SELECT *
     FROM crash_weather
@@ -68,9 +71,10 @@ def get_weather_data(crash_id: str) -> str:
 
 # Goes to era5 data incase if there is missing data in the crash_weather table
 # Need to add 2026 data for this to be tested out
-@tool
 def get_era5_data(crash_id: str) -> str:
     """Use this tool incase the crash_weather table has missing values so you can reference from the era5 data"""
+    if not str(crash_id).strip().isdigit():
+        return "A crash id must be a number."
 
     # First query from collision table to get the crash time
     df_crash_data = data_connection.sql_query(f"""
@@ -102,7 +106,7 @@ def get_era5_data(crash_id: str) -> str:
     if crash_weather_data.empty:
         return "No ERA5 weather found for this crash's time and location."
 
-    return json.dumps(crash_weather_data, default=str)
+    return json.dumps(crash_weather_data.to_dict(orient="records"), default=str)
 
 
 def build_county_filter(county: str | None, table_alias: str) -> str:
@@ -118,7 +122,6 @@ def build_county_filter(county: str | None, table_alias: str) -> str:
     )"""
 
 
-@tool
 def weather_severity(start_date: str, end_date: str, county: str = None) -> str:
     """
     For each weather condition seen in a date range (optionally one Tennessee
@@ -158,7 +161,6 @@ def weather_severity(start_date: str, end_date: str, county: str = None) -> str:
     return df.to_csv(index=False)
 
 
-@tool
 def weather_vs_crashes(start_date: str, end_date: str, county: str = None) -> str:
     """
     For each weather condition in a date range (optionally one Tennessee
@@ -223,17 +225,56 @@ def weather_vs_crashes(start_date: str, end_date: str, county: str = None) -> st
     return comparison.sort_values("crashes", ascending=False).to_csv(index=False)
 
 
-WEATHER_TOOLS = [get_weather_data, get_era5_data, weather_severity, weather_vs_crashes]
+# The lookups the model may ask for, by name. The model never calls these
+# itself: it names them in a JSON reply and run_weather() calls them.
+WEATHER_LOOKUPS = {
+    "get_weather_data": get_weather_data,
+    "get_era5_data": get_era5_data,
+    "weather_severity": weather_severity,
+    "weather_vs_crashes": weather_vs_crashes,
+}
 
-weather_agent = create_agent(
-    model,
-    system_prompt=WEATHER_PROMPT,
-    tools=WEATHER_TOOLS,
-    middleware=[CleanModelOutputMiddleware(tools=WEATHER_TOOLS)],
-)
+
+def run_lookup(name: str, args: dict) -> str:
+    """Run one named weather lookup and return its text, or an error message."""
+    function = WEATHER_LOOKUPS.get(name)
+    if function is None:
+        return f"Unknown lookup '{name}'."
+    try:
+        return function(**(args or {}))
+    except TypeError as error:
+        return f"Wrong arguments for {name}: {error}"
+    except Exception as error:
+        return f"{name} failed: {error}"
+
+
+def run_weather(question: str) -> str:
+    """Answer a weather question in two model calls with no tools.
+
+    1. The model replies with JSON naming the lookups to run.
+    2. Our code runs them.
+    3. The model writes a short summary from the lookup results.
+    """
+    plan = ask_for_json(model, WEATHER_PROMPT, f"Question: {question}", label="weather")
+    calls = plan.get("calls") or []
+    if not isinstance(calls, list) or not calls:
+        return "No weather lookup was needed for this question."
+
+    outputs = []
+    for call in calls[:MAX_WEATHER_LOOKUPS]:
+        if not isinstance(call, dict):
+            continue
+        name = str(call.get("tool", ""))
+        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        result = run_lookup(name, args)
+        outputs.append(f"{name}({json.dumps(args)}):\n{result[:4000]}")
+
+    if not outputs:
+        return "No weather lookup could be run for this question."
+
+    summary_input = f"Question: {question}\n\nLookup results:\n\n" + "\n\n".join(outputs)
+    return ask_for_text(model, WEATHER_SUMMARY_PROMPT, summary_input, label="weather")
+
 
 if __name__ == "__main__":
-    weather_result = weather_agent.invoke(
-        {"messages": [{"role": "user", "content": "What is the weather for crash_id 400422013?"}]}
-    )
-    print(weather_result)
+    print(run_weather("What was the weather for crash_id 400422013?"))

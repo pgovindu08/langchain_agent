@@ -8,14 +8,11 @@ from langgraph.graph import StateGraph, START, END
 from state import State
 from agents.router import run_router_agent
 from agents.planner import (
-    planner_agent,
-    extract_run_query_history,
-    build_table_schema,
-    reset_query_results,
-    count_tool_calls,
+    run_planner,
     current_result_tables as planner_result_tables,
     current_query_errors as planner_query_errors,
 )
+from agents.json_calls import model_call_counts, reset_model_call_counts
 from agents.validation import validate_results
 from agents.analysis import run_analysis
 from agents.narrator import run_narrator
@@ -39,6 +36,7 @@ planner_call_counts: dict[str, int] = {}
 def reset_timing() -> None:
     node_timings.clear()
     planner_call_counts.clear()
+    reset_model_call_counts()
 
 
 def timed_node(name: str, fn):
@@ -61,10 +59,17 @@ def timing_report() -> str:
         text = f"{name} {entry['seconds']:.1f}s"
         if entry["calls"] > 1:
             text += f" x{entry['calls']}"
-        if name == "planner" and planner_call_counts:
-            calls_text = ", ".join(f"{count} {tool}" for tool, count in planner_call_counts.items())
-            text += f" ({calls_text})"
+        details = []
+        if model_call_counts.get(name):
+            details.append(f"{model_call_counts[name]} model calls")
+        if name == "planner" and planner_call_counts.get("run_query"):
+            details.append(f"{planner_call_counts['run_query']} queries")
+        if details:
+            text += f" ({', '.join(details)})"
         parts.append(text)
+    extra_steps = [label for label in ("weather", "news") if model_call_counts.get(label)]
+    for label in extra_steps:
+        parts.append(f"{label} ({model_call_counts[label]} model calls, inside analysis)")
     return " | ".join(parts)
 
 
@@ -107,40 +112,23 @@ def router_node(state: State) -> dict:
 
 
 def planner_node(state: State) -> dict:
-    # Resolve the router's suggested tables' schema here in code instead of
-    # making the planner spend a model+tool round trip on get_table_schema
-    # for tables we already know it needs.
-    reset_query_results()
-    tables = state.get("tables") or []
-    if tables:
-        schema_note = (
-            "Schema for the tables the router suggested (call get_table_schema yourself only "
-            f"for an extra table not listed here):\n{build_table_schema(tables)}"
-        )
-    else:
-        schema_note = "The router did not suggest any tables -- call get_table_schema yourself for whatever tables you need."
-
+    """Asks the planner for SQL (as JSON, no tools) and runs it in code.
+    On a validation retry, tells the planner what failed last time."""
     feedback = ""
     if state.get("validation_problems"):
-        # On a retry, tell the planner exactly what failed last time instead
-        # of having it blindly run the same query again.
         feedback = (
-            "\n\nThe previous attempt failed validation for these reasons: "
+            "The previous attempt failed validation for these reasons: "
             + "; ".join(state["validation_problems"])
             + ". Fix the query and try again."
         )
 
-    content = f"Question: {state['question']}\n\n{schema_note}{feedback}"
-    result = planner_agent.invoke({"messages": [{"role": "user", "content": content}]})
-    sql_list, results_list = extract_run_query_history(result["messages"])
-
-    for tool_name, count in count_tool_calls(result["messages"]).items():
-        planner_call_counts[tool_name] = planner_call_counts.get(tool_name, 0) + count
+    result = run_planner(state["question"], state.get("tables") or [], feedback)
+    planner_call_counts["run_query"] = planner_call_counts.get("run_query", 0) + result["queries_run"]
 
     return {
-        "sql": sql_list,
-        "results": results_list,
-        "plan": result["messages"][-1].content,
+        "sql": result["sql"],
+        "results": result["results"],
+        "plan": result["plan"],
     }
 
 

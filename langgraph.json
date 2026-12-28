@@ -1,13 +1,18 @@
 {
-  "dependencies": [".", "./src"],
+  "dependencies": [
+    ".",
+    "./src"
+  ],
   "graphs": {
-    "router_agent": "./src/agents/router.py:router_agent",
-    "planner_agent": "./src/agents/planner.py:planner_agent",
-    "weather_agent": "./src/agents/weather.py:weather_agent",
-    "news_agent": "./src/agents/news_article.py:news_agent",
-    "analysis_agent": "./src/agents/analysis.py:analysis_agent",
-    "narrator_agent": "./src/agents/narrator.py:narrator_agent",
     "crash_copilot_graph": "./src/graph.py:graph",
+    "router_agent": "./src/agents/router.py:router_agent",
+    "planner_agent": "./src/agent_graphs.py:planner_graph",
+    "analysis_agent": "./src/agent_graphs.py:analysis_graph",
+    "weather_agent": "./src/agent_graphs.py:weather_graph",
+    "news_agent": "./src/agent_graphs.py:news_graph",
+    "narrator_agent": "./src/agents/narrator.py:narrator_agent",
+    "causal_check_agent": "./src/agents/checks.py:causal_wording_agent",
+    "scope_check_agent": "./src/agents/checks.py:scope_check_agent",
     "mmucc_agent": "./src/mmucc_agent.py:mmucc_agent",
     "mmucc_graph": "./src/mmucc_graph.py:graph"
   },

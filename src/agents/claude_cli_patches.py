@@ -157,35 +157,44 @@ class CleanModelOutputMiddleware(AgentMiddleware):
 
 patch_claude_cli_defer_name_fallback()
 
-model = ChatClaudeCli(
+claude_cli_model = ChatClaudeCli(
     model="claude-sonnet-4-6",
-    max_turns=8,
+    max_turns=1,
     default_request_timeout=120,
     history_mode="flatten",
 )
 
-model2 = ChatGroq(
+groq_model = ChatGroq(
     model="openai/gpt-oss-120b"
 )
+
+# Every agent imports `model` from this module -- this is the Claude CLI
+# model everyone uses by default.
+model = claude_cli_model
+
+# Kept for anything that still imports the old name directly.
+model2 = groq_model
 
 
 def build_planner_model():
     """Pick the planner's model from the PLANNER_MODEL env var, so it can be
-    swapped without editing code. Defaults to the claude_cli model everyone
-    else uses, so leaving the variable unset changes nothing.
+    swapped without editing code. Defaults to whatever `model` above is set
+    to (so leaving the variable unset changes nothing beyond that).
 
-    - "claude_cli" (default): the same ChatClaudeCli instance as every other
-      agent (`model` above).
-    - "groq": the existing ChatGroq instance (`model2` above).
+    - "claude_cli": the ChatClaudeCli instance (`claude_cli_model` above).
+    - "groq": the ChatGroq instance (`groq_model` above).
     - "anthropic": ChatAnthropic calling the Claude API directly, which
       needs ANTHROPIC_API_KEY set in the environment.
     """
-    choice = os.getenv("PLANNER_MODEL", "claude_cli").strip().lower()
+    choice = os.getenv("PLANNER_MODEL")
+    if choice is None:
+        return model
+    choice = choice.strip().lower()
 
     if choice == "claude_cli":
-        return model
+        return claude_cli_model
     if choice == "groq":
-        return model2
+        return groq_model
     if choice == "anthropic":
         from langchain_anthropic import ChatAnthropic
         return ChatAnthropic(model="claude-sonnet-4-6")

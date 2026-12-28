@@ -5,12 +5,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import json
 
 import requests
-from langchain.agents import create_agent
-from langchain.tools import tool
 
-from agents.claude_cli_patches import model, CleanModelOutputMiddleware
+from agents.claude_cli_patches import model
+from agents.json_calls import ask_for_json, ask_for_text
 from news_client import news_connection
-from prompts import NEWS_PROMPT
+from prompts import NEWS_PROMPT, NEWS_SUMMARY_PROMPT
+
+MAX_NEWS_SEARCHES = 2
 
 
 def summarize_articles(data: dict) -> str:
@@ -29,7 +30,6 @@ def summarize_articles(data: dict) -> str:
     return json.dumps(articles, indent=2)
 
 
-@tool
 def search_news(query: str, from_date: str = None, to_date: str = None) -> str:
     """Searches recent news articles matching a query, optionally restricted
     to a date range ('YYYY-MM-DD', inclusive). Returns up to 10 articles as
@@ -59,7 +59,6 @@ def search_news(query: str, from_date: str = None, to_date: str = None) -> str:
     return summarize_articles(data)
 
 
-@tool
 def top_headlines(query: str = None, category: str = None) -> str:
     """Gets current top US news headlines, optionally filtered by a search
     query or a category (business, entertainment, general, health, science,
@@ -78,18 +77,48 @@ def top_headlines(query: str = None, category: str = None) -> str:
     return summarize_articles(data)
 
 
-NEWS_TOOLS = [search_news, top_headlines]
+# The searches the model may ask for, by name. The model never calls these
+# itself: it names them in a JSON reply and run_news() calls them.
+NEWS_SEARCHES = {
+    "search_news": search_news,
+    "top_headlines": top_headlines,
+}
 
-news_agent = create_agent(
-    model,
-    system_prompt=NEWS_PROMPT,
-    tools=NEWS_TOOLS,
-    middleware=[CleanModelOutputMiddleware(tools=NEWS_TOOLS)],
-)
+
+def run_news(question: str) -> str:
+    """Find news context in two model calls with no tools.
+
+    1. The model replies with JSON naming the searches to run.
+    2. Our code runs them.
+    3. The model summarizes what was found.
+    """
+    plan = ask_for_json(model, NEWS_PROMPT, f"Question: {question}", label="news")
+    calls = plan.get("calls") or []
+    if not isinstance(calls, list) or not calls:
+        return "No news search was needed for this question."
+
+    outputs = []
+    for call in calls[:MAX_NEWS_SEARCHES]:
+        if not isinstance(call, dict):
+            continue
+        name = str(call.get("tool", ""))
+        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        function = NEWS_SEARCHES.get(name)
+        if function is None:
+            outputs.append(f"Unknown search '{name}'.")
+            continue
+        try:
+            result = function(**args)
+        except TypeError as error:
+            result = f"Wrong arguments for {name}: {error}"
+        outputs.append(f"{name}({json.dumps(args)}):\n{result[:4000]}")
+
+    if not outputs:
+        return "No news search could be run for this question."
+
+    summary_input = f"Question: {question}\n\nSearch results:\n\n" + "\n\n".join(outputs)
+    return ask_for_text(model, NEWS_SUMMARY_PROMPT, summary_input, label="news")
 
 
 if __name__ == "__main__":
-    result = news_agent.invoke(
-        {"messages": [{"role": "user", "content": "Any recent news about traffic safety in Tennessee?"}]}
-    )
-    print(result["messages"][-1].content)
+    print(run_news("Any recent news about traffic safety in Tennessee?"))

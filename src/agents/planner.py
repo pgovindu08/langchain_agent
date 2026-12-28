@@ -6,15 +6,39 @@ import re
 import time
 
 import pandas as pd
-from langchain.agents import create_agent
-from langchain.tools import tool
-from langchain_core.messages import AIMessage, ToolMessage
 
-from agents.claude_cli_patches import planner_model, CleanModelOutputMiddleware
+from agents.claude_cli_patches import planner_model
+from agents.json_calls import ask_for_json
 from db import data_connection
 
 from prompts import PLANNER_PROMPT
 from db_structure import DB_STRUCTURE, JOINS, GOTCHAS
+
+# The planner gets at most this many model calls per question. Each call
+# returns JSON; our code runs the SQL and decides whether another call is
+# needed (to fix a failed query, or to add a table the router missed).
+MAX_PLANNER_ROUNDS = 3
+MAX_QUERIES_PER_ROUND = 3
+
+MAX_QUERY_ROWS = 200
+PREVIEW_ROWS = 50
+# Only a single read-only SELECT/WITH may run -- anything else (DROP, INSERT,
+# a second statement after a ';') is refused before it ever reaches DuckDB.
+allowed_query_start = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
+# SELECT * pulls every column (and often every row) instead of an aggregated
+# result -- refusing it pushes the model toward GROUP BY queries.
+select_star_pattern = re.compile(r"\bSELECT\s+\*\s+FROM\b", re.IGNORECASE)
+
+# The planner's full result tables for the question in progress, reset at the
+# start of each run_planner call. Validation, analysis and checks read these
+# full tables directly; only a short preview is ever sent to a model.
+current_result_tables: list[pd.DataFrame] = []
+current_query_errors: list[str] = []
+
+
+def reset_query_results() -> None:
+    current_result_tables.clear()
+    current_query_errors.clear()
 
 
 def find_table(table_name: str) -> dict | None:
@@ -28,9 +52,7 @@ def find_table(table_name: str) -> dict | None:
 
 
 def build_table_schema(table_names: list[str]) -> str:
-    """The schema-lookup logic itself, kept separate from the tool so
-    planner_node (in graph.py) can call it directly for the router's
-    suggested tables without spending a model+tool round trip on it."""
+    """Columns, join rules and gotchas for the given tables, as JSON text."""
     schema = {"tables": {}, "joins": JOINS, "gotchas": GOTCHAS}
     unknown = []
 
@@ -47,85 +69,31 @@ def build_table_schema(table_names: list[str]) -> str:
     return json.dumps(schema, indent=2)
 
 
-@tool
-def get_table_schema(table_names: list[str]) -> str:
-    """
-    Return the columns, join rules and gotchas for the given tables.
+def run_query(sql: str) -> tuple[str, bool]:
+    """Run one read-only SELECT (or WITH) query.
 
-    The schema for the router's suggested tables is already given to you in
-    your prompt -- only call this yourself for an extra table you find you
-    need that was not in that list.
-    """
-    start = time.perf_counter()
-    result = build_table_schema(table_names)
-    print(f"  [timing] get_table_schema({table_names}): {time.perf_counter() - start:.2f}s")
-    return result
-
-
-MAX_QUERY_ROWS = 200
-PREVIEW_ROWS = 50
-# Only a single read-only SELECT/WITH may run -- anything else (DROP, INSERT,
-# a second statement after a ';') is refused before it ever reaches DuckDB.
-allowed_query_start = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
-# SELECT * pulls every column (and often every row) instead of an aggregated
-# result -- refusing it pushes the model toward GROUP BY queries that are
-# both correct (counting crashes, not raw rows) and cheap to send back.
-select_star_pattern = re.compile(r"\bSELECT\s+\*\s+FROM\b", re.IGNORECASE)
-
-# The planner's full result tables for the one planner_node call in
-# progress, reset via reset_query_results() at the start of each call.
-# Kept here as a module-level global (same pattern as
-# agents/analysis.py's current_result_tables) so validation, analysis and
-# checks can read the full tables directly instead of re-parsing CSV text --
-# only a short preview of each table is ever sent back to a model.
-current_result_tables: list[pd.DataFrame] = []
-current_query_errors: list[str] = []
-
-
-def reset_query_results() -> None:
-    current_result_tables.clear()
-    current_query_errors.clear()
-
-
-@tool
-def run_query(sql: str) -> str:
-    """Run one read-only SELECT (or WITH) query against the crash database.
-
-    Write one aggregated query (GROUP BY, count(DISTINCT MstrRecNbrTxt))
-    rather than exploring with several small ones, and select only the
-    columns you need -- SELECT * is refused. Returns a CSV preview of the
-    result, capped at 50 rows for a readable reply; the full result (up to
-    200 rows) is kept for validation and analysis regardless of the preview
-    size. On a SQL error, returns the error text instead of raising, so you
-    can read it and try again.
+    Returns (text, ok). On success, text is a CSV preview of at most
+    PREVIEW_ROWS rows and the full result (up to MAX_QUERY_ROWS) is kept in
+    current_result_tables. On failure, text is the error message.
     """
     start = time.perf_counter()
     sql = sql.strip().rstrip(";")
 
     if not allowed_query_start.match(sql):
-        error = "Error: only SELECT or WITH queries are allowed."
-        current_query_errors.append(error)
-        return error
+        return "Error: only SELECT or WITH queries are allowed.", False
     if ";" in sql:
-        error = "Error: send one query at a time."
-        current_query_errors.append(error)
-        return error
+        return "Error: send one query at a time.", False
     if select_star_pattern.search(sql):
-        error = "Error: select only the columns you need, and aggregate with GROUP BY -- avoid SELECT *."
-        current_query_errors.append(error)
-        return error
+        return "Error: select only the columns you need, and aggregate with GROUP BY -- avoid SELECT *.", False
 
-    # Wrap the query so the row cap is enforced by DuckDB itself, not by
-    # fetching everything and slicing it in Python afterwards.
+    # Wrap the query so the row cap is enforced by DuckDB itself.
     capped_sql = f"SELECT * FROM ({sql}) AS capped_query LIMIT {MAX_QUERY_ROWS + 1}"
 
     try:
         df = data_connection.sql_query(capped_sql)
     except Exception as error:
-        message = f"SQL error: {error}"
-        current_query_errors.append(message)
         print(f"  [timing] run_query: {time.perf_counter() - start:.2f}s (error)")
-        return message
+        return f"SQL error: {error}", False
 
     truncated = len(df) > MAX_QUERY_ROWS
     full_df = df.head(MAX_QUERY_ROWS)
@@ -139,65 +107,115 @@ def run_query(sql: str) -> str:
             f"{MAX_QUERY_ROWS} are kept -- summarize with GROUP BY instead)"
         )
     elif len(full_df) > PREVIEW_ROWS:
-        note = (
-            f"\n(showing the first {PREVIEW_ROWS} of {len(full_df)} rows to save context; "
-            "the full result is used for validation and analysis)"
-        )
+        note = f"\n(showing the first {PREVIEW_ROWS} of {len(full_df)} rows)"
 
     print(f"  [timing] run_query: {time.perf_counter() - start:.2f}s ({len(full_df)} rows)")
-    return preview_df.to_csv(index=False) + note
+    return preview_df.to_csv(index=False) + note, True
 
 
-def count_tool_calls(messages: list) -> dict[str, int]:
-    """Counts model calls (one per AIMessage) and tool calls by name (one
-    per ToolMessage), for the per-question timing report in graph.py."""
-    counts: dict[str, int] = {}
-    for message in messages:
-        if isinstance(message, AIMessage):
-            counts["model_calls"] = counts.get("model_calls", 0) + 1
-        elif isinstance(message, ToolMessage):
-            name = getattr(message, "name", None) or "tool"
-            counts[name] = counts.get(name, 0) + 1
-    return counts
+def build_planner_message(question: str, table_names: list[str], feedback: str, history: list[str]) -> str:
+    """The text sent to the model for one planner round."""
+    if table_names:
+        schema_text = f"Schema for the tables you can use:\n{build_table_schema(table_names)}"
+    else:
+        schema_text = "No tables were suggested yet. Ask for the tables you need with need_tables."
+
+    parts = [f"Question: {question}", schema_text]
+    if feedback:
+        parts.append(feedback)
+    if history:
+        parts.append("What happened in your earlier rounds:\n" + "\n\n".join(history))
+    return "\n\n".join(parts)
 
 
-AGENT_TOOLS = [get_table_schema, run_query]
+def as_string_list(value) -> list[str]:
+    """Accept a string or a list from the model's JSON and return a list of strings."""
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, list):
+        return [str(item) for item in value if str(item).strip()]
+    return []
 
-planner_agent = create_agent(
-    planner_model,
-    system_prompt=PLANNER_PROMPT,
-    tools=AGENT_TOOLS,
-    middleware=[CleanModelOutputMiddleware(tools=AGENT_TOOLS)],
-)
 
+def run_planner(question: str, table_names: list[str], feedback: str = "") -> dict:
+    """Turn a question into SQL, run it, and return the results.
 
-def extract_run_query_history(messages: list) -> tuple[list[str], list[str]]:
-    """Pull every (sql, result) pair the planner actually ran through
-    run_query, so the graph can validate and analyze them downstream.
-
-    Each AIMessage carries tool_calls with an id; the matching ToolMessage
-    later in the list carries that same id as tool_call_id. Matching on that
-    id (rather than just taking every ToolMessage) is what lets this skip
-    get_table_schema calls and keep only run_query's SQL and results.
+    The model only ever replies with JSON (see PLANNER_PROMPT). Our code runs
+    the SQL, and decides whether to ask the model again: to fix a failed
+    query, to add a table it asked for, or when it asked to see results
+    first. At most MAX_PLANNER_ROUNDS model calls.
     """
-    sql_by_call_id = {}
-    for message in messages:
-        for call in getattr(message, "tool_calls", None) or []:
-            if call.get("name") == "run_query":
-                sql_by_call_id[call["id"]] = call["args"].get("sql", "")
+    reset_query_results()
+    tables = list(table_names)
+    history: list[str] = []
+    sql_list: list[str] = []
+    results_list: list[str] = []
+    explanation = ""
+    round_errors: list[str] = []
 
-    sql_list = []
-    results_list = []
-    for message in messages:
-        if isinstance(message, ToolMessage) and message.tool_call_id in sql_by_call_id:
-            sql_list.append(sql_by_call_id[message.tool_call_id])
-            results_list.append(message.content)
+    for round_number in range(1, MAX_PLANNER_ROUNDS + 1):
+        content = build_planner_message(question, tables, feedback, history)
+        reply = ask_for_json(planner_model, PLANNER_PROMPT, content, label="planner")
 
-    return sql_list, results_list
+        if not reply:
+            history.append(f"Round {round_number}: your reply was not valid JSON.")
+            continue
+
+        explanation = str(reply.get("explanation", explanation))
+        needed_tables = [t for t in as_string_list(reply.get("need_tables")) if t not in tables]
+        queries = as_string_list(reply.get("queries"))[:MAX_QUERIES_PER_ROUND]
+
+        if needed_tables:
+            tables.extend(needed_tables)
+            unknown = [t for t in needed_tables if find_table(t) is None]
+            note = f"Round {round_number}: added schema for {needed_tables}."
+            if unknown:
+                note += f" These are not usable tables: {unknown}."
+            history.append(note)
+            if not queries:
+                continue
+
+        if not queries:
+            history.append(f"Round {round_number}: you sent no queries.")
+            continue
+
+        round_errors = []
+        round_notes = []
+        for sql in queries:
+            text, ok = run_query(sql)
+            if ok:
+                sql_list.append(sql)
+                results_list.append(text)
+                round_notes.append(f"Query:\n{sql}\nResult:\n{text}")
+            else:
+                round_errors.append(text)
+                round_notes.append(f"Query:\n{sql}\nFailed: {text}")
+        history.append(f"Round {round_number}:\n" + "\n\n".join(round_notes))
+
+        # Finished when every query worked, unless the model asked to see the
+        # results before writing more queries.
+        if not round_errors and reply.get("done", True) is not False:
+            break
+        if round_errors:
+            history.append("Fix only the failed queries; the successful ones are already saved.")
+
+    # Only errors from the last round count: earlier ones were sent back to
+    # the model to fix.
+    current_query_errors.extend(round_errors)
+    if not sql_list and not round_errors:
+        current_query_errors.append("The planner did not produce any query that ran.")
+
+    return {
+        "sql": sql_list,
+        "results": results_list,
+        "plan": explanation,
+        "queries_run": len(sql_list),
+    }
 
 
 if __name__ == "__main__":
-    planner_result = planner_agent.invoke(
-        {"messages": [{"role": "user", "content": "What tables are needed to find the county with highest crash count?"}]}
+    output = run_planner(
+        "Which county in TN has the most number of crashes?",
+        ["collision", "lookup_county"],
     )
-    print(planner_result)
+    print(json.dumps(output, indent=2))
