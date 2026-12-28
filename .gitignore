@@ -12,3 +12,6 @@ mmucc_run.db
 groq.txt
 src/Traffic Data/
 backup_before_json_agents_2026-12-27/
+src/mmucc_agent.py
+src/mmucc_graph.py
+src/sample.py

@@ -23,9 +23,3 @@ huggingface_hub==2.4.0            # downloads the database (get_database.py)
 # --- Utilities ---
 python-dotenv==1.2.4
 requests==2.34.2                  # news agent (NewsAPI)
-
-# --- Optional: only for the older MMUCC question generator (src/mmucc_graph.py) ---
-# pymupdf
-# sentence-transformers
-# scikit-learn
-# sqlalchemy

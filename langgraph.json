@@ -12,9 +12,7 @@
     "news_agent": "./src/agent_graphs.py:news_graph",
     "narrator_agent": "./src/agents/narrator.py:narrator_agent",
     "causal_check_agent": "./src/agents/checks.py:causal_wording_agent",
-    "scope_check_agent": "./src/agents/checks.py:scope_check_agent",
-    "mmucc_agent": "./src/mmucc_agent.py:mmucc_agent",
-    "mmucc_graph": "./src/mmucc_graph.py:graph"
+    "scope_check_agent": "./src/agents/checks.py:scope_check_agent"
   },
   "env": ".env"
 }
